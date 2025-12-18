@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0" />
+<title>Enrutamiento - Santiago (Demo)</title>
+
+<!-- Leaflet CSS -->
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+ integrity="sha256-sA+e2hGkYv0v1tM+g2cF1kq8JkKk0y2b9gT9Z6tYwEw="
+ crossorigin=""/>
+
+<style>
+  html,body,#map { height:100%; margin:0; padding:0; font-family:Arial,Helvetica,sans-serif; }
+  /* Floating top button */
+  .top-btn {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 1000;
+    background:#007bff;
+    color:#fff;
+    border:none;
+    padding:10px 16px;
+    border-radius:6px;
+    box-shadow:0 2px 6px rgba(0,0,0,0.3);
+    cursor:pointer;
+  }
+  /* Drawer form */
+  .drawer {
+    position: absolute;
+    top: 56px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 92%;
+    max-width:720px;
+    z-index: 1000;
+    background: rgba(255,255,255,0.98);
+    border-radius:8px;
+    box-shadow:0 4px 16px rgba(0,0,0,0.25);
+    display:none;
+    padding:12px;
+  }
+  .drawer.show { display:block; }
+  .row { display:flex; gap:8px; align-items:center; }
+  input[type="text"]{ flex:1; padding:8px; border:1px solid #ccc; border-radius:4px; }
+  button.btn { background:#28a745;color:white;border:none;padding:8px 10px;border-radius:4px; cursor:pointer; }
+  .list { max-height:220px; overflow:auto; margin-top:8px; border-top:1px solid #eee; padding-top:8px; }
+  .item { display:flex; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px dashed #eee; align-items:center; }
+  .item .meta { font-size:13px; color:#333; }
+  .small { font-size:12px; color:#666; }
+  .control-btn { background:#ffc107;border:none;padding:6px 8px;border-radius:4px;cursor:pointer;margin-left:6px; }
+  .danger { background:#dc3545; color:white; }
+  .edit { background:#17a2b8; color:white; }
+  .help { position:absolute; right:12px; top:12px; z-index:1000; background:#fff;border-radius:50%; padding:6px; box-shadow:0 1px 6px rgba(0,0,0,0.2); }
+  /* Mobile friendliness */
+  @media(max-width:420px){ .drawer{ width:96%; left:50%; transform:translateX(-50%);} .top-btn{padding:8px 12px;} }
+</style>
+</head>
+<body>
+
+<button class="top-btn" id="toggleForm">+ Dirección</button>
+<button class="help" id="helpBtn" title="Ayuda">?</button>
+
+<div class="drawer" id="drawer">
+  <div class="row">
+    <input id="addressInput" type="text" placeholder="Ej: Av. Providencia 1000, Santiago" />
+    <button class="btn" id="addBtn">Agregar</button>
+  </div>
+
+  <div class="list" id="addressList" aria-live="polite"></div>
+  <div class="small" style="margin-top:8px;">Consejo: escribe una dirección en Santiago y pulsa "Agregar".</div>
+</div>
+
+<div id="map"></div>
+
+<!-- Leaflet JS -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+ integrity="sha256-o9N1j7gVg8p2tX2bKp0t4b0bQw1c2bq9ta6X6t0Rygk="
+ crossorigin=""></script>
+
+<script>
+/* ---------- Config inicial ---------- */
+const SANTIAGO = { lat: -33.4489, lon: -70.6693, zoom: 12 }; // centro de Santiago
+const GROUP_DISTANCE_M = 2000; // 2 km en metros
+const NOMINATIM_BASE = "https://nominatim.openstreetmap.org/search";
+
+/* Datos en memoria */
+let places = []; // {id, address, lat, lon, marker}
+let groupLayers = []; // círculos dibujados en el mapa
+
+/* Mapa */
+const map = L.map('map').setView([SANTIAGO.lat, SANTIAGO.lon], SANTIAGO.zoom);
+
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; OpenStreetMap'
+}).addTo(map);
+
+/* UI handlers */
+const toggleFormBtn = document.getElementById('toggleForm');
+const drawer = document.getElementById('drawer');
+const addBtn = document.getElementById('addBtn');
+const addressInput = document.getElementById('addressInput');
+const listEl = document.getElementById('addressList');
+const helpBtn = document.getElementById('helpBtn');
+
+toggleFormBtn.addEventListener('click', ()=> drawer.classList.toggle('show'));
+helpBtn.addEventListener('click', ()=> alert('Ingresa direcciones manualmente. Cada grupo de direcciones a ≤ 2 km mostrará un círculo amarillo. Puedes editar o eliminar direcciones.'));
+
+addBtn.addEventListener('click', ()=> {
+  const text = addressInput.value.trim();
+  if(!text) return alert('Ingrese una dirección.');
+  addAddress(text);
+  addressInput.value = '';
+});
+
+/* ---------- Utilidades: Haversine (metros) ---------- */
+function toRad(deg){ return deg * Math.PI / 180; }
+function haversineMeters(lat1, lon1, lat2, lon2){
+  const R = 6371000; // metros
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLon/2)**2;
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return R * c;
+}
+
+/* ---------- Geocoding con Nominatim (fetch) ----------
+   Se recomienda respetar rate limits y configurar un User-Agent/Referer.
+   Aquí enviamos "format=json" y "limit=1". */
+async function geocode(address){
+  const q = encodeURIComponent(address + ", Santiago, Chile");
+  const url = `${NOMINATIM_BASE}?q=${q}&format=json&limit=1&addressdetails=0&accept-language=es`;
+  // Nota: en entornos de producción añade un encabezado identificador si el servidor lo permite.
+  const resp = await fetch(url, { headers: { 'Referer': location.origin } });
+  if(!resp.ok) throw new Error('Error en geocoding: ' + resp.status);
+  const data = await resp.json();
+  if(!data || data.length===0) throw new Error('No se encontró la dirección.');
+  return { lat: parseFloat(data[0].lat), lon: parseFloat(data[0].lon) };
+}
+
+/* ---------- Manejo de direcciones: agregar, editar, eliminar ---------- */
+let idCounter = 1;
+async function addAddress(addressText){
+  try {
+    toggleFormBtn.disabled = true;
+    addBtn.disabled = true;
+    toggleFormBtn.textContent = 'Geocoding...';
+    // Geocode (usuario manual -> llamadas pocas)
+    const coords = await geocode(addressText);
+    const id = idCounter++;
+    const marker = L.marker([coords.lat, coords.lon]).addTo(map)
+      .bindPopup(`<b>${escapeHtml(addressText)}</b><br><small class="small">Lat:${coords.lat.toFixed(5)} Lon:${coords.lon.toFixed(5)}</small>`);
+    const place = { id, address: addressText, lat: coords.lat, lon: coords.lon, marker };
+    places.push(place);
+    renderList();
+    recomputeGroups();
+    // Centrar levemente para que el usuario vea el marcador
+    map.panTo([coords.lat, coords.lon]);
+  } catch(err){
+    alert('Error: ' + err.message);
+  } finally {
+    toggleFormBtn.disabled = false;
+    addBtn.disabled = false;
+    toggleFormBtn.textContent = '+ Dirección';
+  }
+}
+
+function editAddress(id){
+  const p = places.find(x=>x.id===id);
+  if(!p) return;
+  const newAddr = prompt('Editar dirección:', p.address);
+  if(newAddr===null) return; // cancel
+  if(newAddr.trim()==='') return alert('Dirección vacía no permitida.');
+  // Re-geocode nuevo texto
+  (async ()=>{
+    try {
+      toggleFormBtn.disabled = true;
+      addBtn.disabled = true;
+      toggleFormBtn.textContent = 'Geocoding...';
+      const coords = await geocode(newAddr);
+      // actualizar
+      p.address = newAddr;
+      p.lat = coords.lat;
+      p.lon = coords.lon;
+      // mover marcador
+      p.marker.setLatLng([coords.lat, coords.lon]);
+      p.marker.setPopupContent(`<b>${escapeHtml(newAddr)}</b><br><small class="small">Lat:${coords.lat.toFixed(5)} Lon:${coords.lon.toFixed(5)}</small>`);
+      renderList();
+      recomputeGroups();
+      map.panTo([coords.lat, coords.lon]);
+    } catch(e){
+      alert('Error al geocodificar: ' + e.message);
+    } finally {
+      toggleFormBtn.disabled = false;
+      addBtn.disabled = false;
+      toggleFormBtn.textContent = '+ Dirección';
+    }
+  })();
+}
+
+function deleteAddress(id){
+  const idx = places.findIndex(x=>x.id===id);
+  if(idx===-1) return;
+  map.removeLayer(places[idx].marker);
+  places.splice(idx,1);
+  renderList();
+  recomputeGroups();
+}
+
+/* Render lista UI */
+function renderList(){
+  listEl.innerHTML = '';
+  if(places.length===0){
+    listEl.innerHTML = '<div class="small">Sin direcciones agregadas.</div>';
+    return;
+  }
+  for(const p of places){
+    const div = document.createElement('div');
+    div.className = 'item';
+    div.innerHTML = `
+      <div>
+        <div class="meta">${escapeHtml(p.address)}</div>
+        <div class="small">Lat ${p.lat.toFixed(5)} • Lon ${p.lon.toFixed(5)}</div>
+      </div>
+      <div>
+        <button class="control-btn edit" data-id="${p.id}">Editar</button>
+        <button class="control-btn danger" data-id="${p.id}">Eliminar</button>
+      </div>
+    `;
+    listEl.appendChild(div);
+  }
+  // attach events
+  listEl.querySelectorAll('.edit').forEach(b=>b.addEventListener('click', e=> editAddress(Number(e.target.dataset.id))));
+  listEl.querySelectorAll('.danger').forEach(b=>b.addEventListener('click', e=> {
+    const id = Number(e.target.dataset.id);
+    if(confirm('Eliminar dirección?')) deleteAddress(id);
+  }));
+}
+
+/* ---------- Agrupamiento simple (single-linkage): si un punto está a ≤D de cualquier miembro del grupo, entra ---------- */
+function clusterPlaces(points, maxDistMeters){
+  const groups = [];
+  const visited = new Set();
+  for(let i=0;i<points.length;i++){
+    if(visited.has(i)) continue;
+    // nueva componente
+    const stack = [i];
+    const comp = [];
+    visited.add(i);
+    while(stack.length){
+      const u = stack.pop();
+      comp.push(u);
+      for(let v=0; v<points.length; v++){
+        if(visited.has(v)) continue;
+        const d = haversineMeters(points[u].lat, points[u].lon, points[v].lat, points[v].lon);
+        if(d <= maxDistMeters){
+          visited.add(v);
+          stack.push(v);
+        }
+      }
+    }
+    groups.push(comp.map(idx=>points[idx]));
+  }
+  return groups;
+}
+
+/* Dibuja círculos amarillos (uno por grupo) y limpia los anteriores */
+function recomputeGroups(){
+  // Limpiar capas
+  for(const layer of groupLayers) map.removeLayer(layer);
+  groupLayers = [];
+
+  if(places.length===0) return;
+
+  const pts = places.map(p => ({lat:p.lat, lon:p.lon, ref:p}));
+  const groups = clusterPlaces(pts, GROUP_DISTANCE_M);
+
+  // dibujar cada grupo: calcular centro (promedio) y radio max
+  groups.forEach((grp, i)=>{
+    // centroid calculado por promedio de lat/lon (suficiente para tamaño de ciudad)
+    const avgLat = grp.reduce((s,p)=>s+p.lat,0)/grp.length;
+    const avgLon = grp.reduce((s,p)=>s+p.lon,0)/grp.length;
+    // radio = máxima distancia entre centro y puntos (en metros) + 100 m margen
+    const radiom = Math.max(...grp.map(p=>haversineMeters(avgLat, avgLon, p.lat, p.lon))) + 100;
+    // circle yellow
+    const circle = L.circle([avgLat, avgLon], {
+      radius: radiom,
+      color: '#ffdf5c',
+      fillColor: '#fff7d6',
+      fillOpacity: 0.35,
+      weight: 2
+    }).addTo(map);
+    // tooltip con resumen
+    const addresses = grp.map(p=>p.ref.address).join('<br>');
+    circle.bindPopup(`<b>Grupo ${i+1} (${grp.length} dir.)</b><br>${addresses}`);
+    groupLayers.push(circle);
+  });
+
+  // Opcional: ajustar view para mostrar todos los grupos/markers
+  try {
+    const groupAll = new L.featureGroup(places.map(p=>p.marker));
+    map.fitBounds(groupAll.getBounds().pad(0.2));
+  } catch(e){}
+}
+
+/* Escape simple para HTML en popups */
+function escapeHtml(text){
+  return text.replace(/[&<>"']/g, function(m){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]); });
+}
+
+/* Inicial: centrar en Santiago y mostrar una sugerencia */
+map.setView([SANTIAGO.lat, SANTIAGO.lon], SANTIAGO.zoom);
+
+/* --- Exposición para debugging (opcional) --- */
+window.app = { places, recomputeGroups };
+
+/* --- Demo: ejemplo de 3 direcciones (descomentá si quieres) ---
+addAddress('Av. Providencia 1000, Santiago');
+addAddress('Av. Providencia 1200, Santiago');
+addAddress('Plaza de Armas, Santiago');
+*/
+</script>
+
+</body>
+</html>
